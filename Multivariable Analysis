@@ -1,0 +1,764 @@
+rm(list = ls())
+
+library(readxl)
+library(dplyr)
+
+setwd("")
+overall_raw_data<-read_xlsx(".xlsx")
+all_event_raw_data<-read_xlsx(".xlsx")
+
+
+
+if (!requireNamespace("brglm2", quietly = TRUE)) {
+  install.packages("brglm2")
+}
+
+
+# 1. 数据整理
+
+if (!exists("overall_raw_data") || !exists("all_event_raw_data")) {
+  stop("请先确认 overall_raw_data 和 all_event_raw_data 已经读入。")
+}
+
+raw <- as.data.frame(overall_raw_data, check.names = FALSE)
+ev0 <- as.data.frame(all_event_raw_data, check.names = FALSE)
+
+names(raw) <- trimws(names(raw))
+names(ev0) <- trimws(names(ev0))
+
+
+clean_chr <- function(x) {
+  x <- as.character(x)
+  x <- gsub("[\u00A0\u2007\u202F]", " ", x, perl = TRUE)
+  x <- gsub("[\u200B-\u200D\uFEFF]", "", x, perl = TRUE)
+  x <- trimws(gsub("[[:space:]]+", " ", x, perl = TRUE))
+  
+  x[tolower(x) %in% c(
+    "", "na", "n/a", "nan", "null", "none",
+    "not available", "not reported", "unknown",
+    "未报告", "未知", "不详", "缺失"
+  )] <- NA_character_
+  
+  x
+}
+
+
+convert_date <- function(x) {
+  
+  if (inherits(x, "Date")) return(x)
+  if (inherits(x, "POSIXt")) return(as.Date(x))
+  
+  if (is.numeric(x)) {
+    return(as.Date(x, origin = "1899-12-30"))
+  }
+  
+  x <- clean_chr(x)
+  out <- rep(as.Date(NA), length(x))
+  
+  is_serial <- !is.na(x) & grepl("^[0-9]{4,5}$", x)
+  
+  out[is_serial] <- as.Date(
+    as.numeric(x[is_serial]),
+    origin = "1899-12-30"
+  )
+  
+  formats <- c(
+    "%Y-%m-%d",
+    "%Y/%m/%d",
+    "%m/%d/%Y",
+    "%Y.%m.%d",
+    "%Y-%m-%d %H:%M:%S"
+  )
+  
+  for (f in formats) {
+    idx <- which(!is.na(x) & is.na(out))
+    if (length(idx)) {
+      out[idx] <- as.Date(x[idx], format = f)
+    }
+  }
+  
+  out
+}
+
+
+num_strict <- function(x, label) {
+  
+  z <- clean_chr(x)
+  
+  v <- suppressWarnings(
+    as.numeric(gsub(",", "", z, fixed = TRUE))
+  )
+  
+  if (any(!is.na(z) & is.na(v))) {
+    stop("无法将字段解析为数值：", label)
+  }
+  
+  v
+}
+
+
+fmt_p <- function(p) {
+  
+  if (is.na(p)) return("NE")
+  if (p < 0.001) return("<0.001")
+  
+  sprintf("%.3f", p)
+}
+
+
+
+# 2. 药物数据
+
+
+required <- c(
+  "BLAnumber",
+  "Generic_name",
+  "FDA_approval_date",
+  "status",
+  "time_year",
+  "Therapeutic_area",
+  "Modality",
+  "Near_regulatory_deadline_approval",
+  "Number_pivotaltrial_type",
+  "Control_type",
+  "Randomized",
+  "Blinding",
+  "Safety_outcome"
+)
+
+missing_cols <- setdiff(required, names(raw))
+
+if (length(missing_cols)) {
+  stop("Overall数据缺少字段：", paste(missing_cols, collapse = ", "))
+}
+
+raw <- raw[, required, drop = FALSE]
+
+raw$BLAnumber <- clean_chr(raw$BLAnumber)
+raw$Generic_name <- clean_chr(raw$Generic_name)
+
+raw$FDA_approval_date <- convert_date(raw$FDA_approval_date)
+
+raw$status <- num_strict(raw$status, "status")
+raw$time_year <- num_strict(raw$time_year, "time_year")
+
+if (anyNA(raw$BLAnumber) ||
+    anyDuplicated(raw$BLAnumber) ||
+    anyNA(raw$FDA_approval_date)) {
+  stop("BLA编号重复、缺失或FDA批准日期缺失。")
+}
+
+if (any(is.na(raw$status) | !raw$status %in% 0:2)) {
+  stop("status必须为0、1、2。")
+}
+
+if (any(!is.finite(raw$time_year) | raw$time_year < 0)) {
+  stop("time_year存在无效数据。")
+}
+
+
+
+# 3. 上市后安全事件
+
+event_cols <- c(
+  "BLA number",
+  "Generic_name",
+  "safety_event",
+  "event_type",
+  "FDA_approval_date",
+  "event_date",
+  "day"
+)
+
+missing_cols <- setdiff(event_cols, names(ev0))
+
+if (length(missing_cols)) {
+  stop("all_event数据缺少字段：",
+       paste(missing_cols, collapse = ", "))
+}
+
+
+ev <- data.frame(
+  BLAnumber = clean_chr(ev0[["BLA number"]]),
+  Drug_event = clean_chr(ev0[["Generic_name"]]),
+  Type = clean_chr(ev0[["safety_event"]]),
+  Event_type = clean_chr(ev0[["event_type"]]),
+  Approve_event = convert_date(ev0[["FDA_approval_date"]]),
+  Event_date = convert_date(ev0[["event_date"]]),
+  day_original = num_strict(ev0[["day"]], "day"),
+  stringsAsFactors = FALSE
+)
+
+
+cutoff <- as.Date("2026-05-06")
+
+if (anyNA(ev$Event_type)) {
+  stop("事件表存在event_type缺失。")
+}
+
+if (anyNA(ev$BLAnumber) ||
+    anyNA(ev$Event_date) ||
+    anyNA(ev$Approve_event)) {
+  stop("事件表存在BLA编号或日期缺失。")
+}
+
+if (any(!ev$BLAnumber %in% raw$BLAnumber)) {
+  stop("事件表存在Overall数据中没有的BLA。")
+}
+
+if (any(ev$Event_date > cutoff)) {
+  stop("存在研究截止日期之后的事件。")
+}
+
+if (any(ev$Event_date < ev$Approve_event)) {
+  stop("存在早于FDA批准日期的事件。")
+}
+
+if (anyNA(ev$day_original) ||
+    any(ev$day_original !=
+        as.numeric(ev$Event_date - ev$Approve_event))) {
+  stop("事件表day与事件日期不一致。")
+}
+
+
+# 核对药品名称
+normalize_name <- function(x) {
+  tolower(gsub("[[:space:]]+", "", clean_chr(x)))
+}
+
+name_check <- match(ev$BLAnumber, raw$BLAnumber)
+
+if (any(
+  normalize_name(ev$Drug_event) !=
+  normalize_name(raw$Generic_name[name_check]),
+  na.rm = TRUE
+)) {
+  stop("事件表药品名称与Overall数据不一致。")
+}
+
+
+# 只纳入上市后新增事件
+ev_new <- ev %>%
+  filter(Event_type == "New")
+
+target_types <- c(
+  "Withdrawal",
+  "Boxed Warning",
+  "Warnings and Precautions",
+  "REMS"
+)
+
+exit_types <- c(
+  "Withdrawal",
+  "Withdrawal_Other"
+)
+
+unknown <- setdiff(
+  unique(ev_new$Type),
+  c(target_types, "Withdrawal_Other")
+)
+
+if (length(unknown)) {
+  stop("发现未定义的安全事件类型：",
+       paste(unknown, collapse = ", "))
+}
+
+
+
+# 4. 事件数量及观察时间
+
+
+exit_dates <- ev_new %>%
+  filter(Type %in% exit_types) %>%
+  group_by(BLAnumber) %>%
+  summarise(
+    first_exit = min(Event_date),
+    n_exit = n(),
+    .groups = "drop"
+  )
+
+if (any(exit_dates$n_exit > 1)) {
+  stop("同一BLA存在多个Withdrawal，请核查。")
+}
+
+
+# Withdrawal之后不应再出现其他事件
+ev_checked <- ev %>%
+  left_join(exit_dates, by = "BLAnumber")
+
+invalid_after <- ev_checked %>%
+  filter(!is.na(first_exit) & Event_date > first_exit)
+
+if (nrow(invalid_after) > 0) {
+  print(invalid_after)
+  stop("发现Withdrawal之后仍有事件，停止分析。")
+}
+
+
+# 每个药物新增安全事件数量
+count_by_drug <- ev_new %>%
+  filter(Type %in% target_types) %>%
+  count(BLAnumber, name = "event_count")
+
+
+# 安全相关撤市日期
+safe_withdrawal <- ev_new %>%
+  filter(Type == "Withdrawal") %>%
+  group_by(BLAnumber) %>%
+  summarise(
+    safety_withdrawal_date = min(Event_date),
+    .groups = "drop"
+  )
+
+
+# 非安全相关撤市日期
+other_withdrawal <- ev_new %>%
+  filter(Type == "Withdrawal_Other") %>%
+  group_by(BLAnumber) %>%
+  summarise(
+    other_withdrawal_date = min(Event_date),
+    .groups = "drop"
+  )
+
+
+# 合并药物级数据
+analysis_all <- raw %>%
+  left_join(count_by_drug, by = "BLAnumber") %>%
+  left_join(safe_withdrawal, by = "BLAnumber") %>%
+  left_join(other_withdrawal, by = "BLAnumber") %>%
+  mutate(
+    
+    event_count = coalesce(event_count, 0L),
+    
+    count_end_date = pmin(
+      cutoff,
+      safety_withdrawal_date,
+      other_withdrawal_date,
+      na.rm = TRUE
+    ),
+    
+    exposure_days = as.numeric(
+      count_end_date - FDA_approval_date
+    ),
+    
+    exposure_years = exposure_days / 365.25
+  )
+
+
+if (any(
+  !is.finite(analysis_all$exposure_years) |
+  analysis_all$exposure_years <= 0
+)) {
+  stop("存在非正数或缺失观察人时。")
+}
+
+
+
+# 5. 竞争风险状态
+
+
+first_target <- ev_new %>%
+  filter(Type %in% target_types) %>%
+  group_by(BLAnumber) %>%
+  summarise(
+    first_target = min(Event_date),
+    .groups = "drop"
+  )
+
+
+checking <- analysis_all %>%
+  left_join(first_target, by = "BLAnumber")
+
+
+expected_status <- ifelse(
+  !is.na(checking$first_target),
+  1L,
+  ifelse(!is.na(checking$other_withdrawal_date), 2L, 0L)
+)
+
+
+if (any(checking$status != expected_status)) {
+  print(
+    checking[
+      checking$status != expected_status,
+      c("BLAnumber", "status",
+        "first_target", "other_withdrawal_date")
+    ]
+  )
+  
+  stop("竞争风险状态与事件明细不一致。")
+}
+
+
+
+# 6. 解释变量及参照组
+
+
+vars <- c(
+  "Therapeutic_area",
+  "Modality",
+  "Near_regulatory_deadline_approval",
+  "Number_pivotaltrial_type",
+  "Control_type",
+  "Blinding",
+  "Randomized",
+  "Safety_outcome"
+)
+
+
+levels_map <- list(
+  
+  Therapeutic_area = c(
+    "Oncology and Hematology",
+    "Anti-infective products",
+    "Autoimmune",
+    "Cardiology",
+    "Endocrinology",
+    "Neurology products",
+    "Other"
+  ),
+  
+  Modality = c(
+    "mAb",
+    "Bispecific antibody",
+    "ADC",
+    "Enzyme",
+    "Fusion Protein",
+    "Other"
+  ),
+  
+  Near_regulatory_deadline_approval = c(
+    "N", "Y"
+  ),
+  
+  Number_pivotaltrial_type = c(
+    "≤1", "2", "≥3"
+  ),
+  
+  Control_type = c(
+    "Non-concurrent",
+    "Active or placebo control"
+  ),
+  
+  Blinding = c(
+    "Non-double-blind",
+    "Double-blind"
+  ),
+  
+  Randomized = c(
+    "Non-randomized",
+    "Randomized"
+  ),
+  
+  Safety_outcome = c(
+    "Not prespecified",
+    "Prespecified"
+  )
+)
+
+
+# 统一分类变量格式
+for (v in vars) {
+  analysis_all[[v]] <- clean_chr(analysis_all[[v]])
+}
+
+
+# Modality类别统一
+analysis_all$Modality[
+  tolower(analysis_all$Modality) == "enzyme"
+] <- "Enzyme"
+
+analysis_all$Modality[
+  tolower(analysis_all$Modality) == "other"
+] <- "Other"
+
+analysis_all$Modality[
+  tolower(analysis_all$Modality) %in%
+    c("bispecific antibody", "bsab")
+] <- "Bispecific antibody"
+
+
+# pivotal trial数量统一
+analysis_all$Number_pivotaltrial_type[
+  analysis_all$Number_pivotaltrial_type %in%
+    c("<=1", "≤ 1", "<= 1")
+] <- "≤1"
+
+analysis_all$Number_pivotaltrial_type[
+  analysis_all$Number_pivotaltrial_type %in%
+    c(">=3", "≥ 3", ">= 3")
+] <- "≥3"
+
+
+# 核查类别并设置参照组
+for (v in vars) {
+  
+  unexpected <- setdiff(
+    unique(na.omit(analysis_all[[v]])),
+    levels_map[[v]]
+  )
+  
+  if (length(unexpected)) {
+    stop(
+      v, "出现未知类别：",
+      paste(unexpected, collapse = ", ")
+    )
+  }
+  
+  analysis_all[[v]] <- factor(
+    analysis_all[[v]],
+    levels = levels_map[[v]]
+  )
+}
+
+
+
+# 7. 完整
+
+
+analysis_all$included <- complete.cases(
+  analysis_all[, vars, drop = FALSE]
+) &
+  is.finite(analysis_all$exposure_years) &
+  analysis_all$exposure_years > 0 &
+  !is.na(analysis_all$event_count)
+
+
+d <- droplevels(
+  analysis_all[
+    analysis_all$included,
+    ,
+    drop = FALSE
+  ]
+)
+
+
+if (nrow(d) < 30) {
+  stop("完整案例数量过少，停止分析。")
+}
+
+
+# 检查参照组
+for (v in vars) {
+  
+  if (!levels_map[[v]][1] %in%
+      as.character(d[[v]])) {
+    stop("完整案例中缺少参照组：", v)
+  }
+}
+
+
+
+# 8. 多变量 Poisson 回归
+
+
+form <- as.formula(
+  paste0(
+    "event_count ~ ",
+    paste(sprintf("`%s`", vars), collapse = " + "),
+    " + offset(log(exposure_years))"
+  )
+)
+
+
+# 检查设计矩阵
+X <- model.matrix(form, data = d)
+
+if (qr(X)$rank < ncol(X)) {
+  stop("模型矩阵秩亏，请检查变量之间的完全共线性。")
+}
+
+
+# 普通Poisson
+fit_ml <- tryCatch(
+  glm(
+    form,
+    data = d,
+    family = poisson(link = "log"),
+    control = glm.control(
+      maxit = 200,
+      epsilon = 1e-10
+    )
+  ),
+  error = function(e) NULL
+)
+
+
+# 检查零事件类别
+zero_event_level <- FALSE
+
+for (v in vars) {
+  
+  for (lv in levels(d[[v]])) {
+    
+    idx <- as.character(d[[v]]) == lv
+    
+    if (sum(idx) > 0 &&
+        sum(d$event_count[idx]) == 0) {
+      
+      zero_event_level <- TRUE
+    }
+  }
+}
+
+
+# 检查普通Poisson是否稳定
+ml_extreme <- TRUE
+
+if (!is.null(fit_ml)) {
+  
+  b <- coef(fit_ml)
+  
+  V <- tryCatch(
+    vcov(fit_ml),
+    error = function(e) NULL
+  )
+  
+  ml_extreme <-
+    !isTRUE(fit_ml$converged) ||
+    any(!is.finite(b)) ||
+    any(abs(b) > 15, na.rm = TRUE) ||
+    is.null(V) ||
+    any(!is.finite(V))
+}
+
+
+# 必要时采用AS_mean偏倚校正
+needs_bias <- zero_event_level || ml_extreme
+
+fit_br <- NULL
+
+if (needs_bias) {
+  
+  fit_br <- tryCatch(
+    glm(
+      form,
+      data = d,
+      family = poisson(link = "log"),
+      method = brglm2::brglmFit,
+      type = "AS_mean",
+      control = glm.control(
+        maxit = 300,
+        epsilon = 1e-10
+      )
+    ),
+    error = function(e) NULL
+  )
+  
+  if (is.null(fit_br) || !isTRUE(fit_br$converged)) {
+    stop("偏倚校正Poisson拟合失败，请检查数据。")
+  }
+}
+
+
+if (needs_bias) {
+  model_primary <- fit_br
+  model_name <- "Bias-reduced Poisson (AS_mean)"
+} else {
+  model_primary <- fit_ml
+  model_name <- "Standard Poisson ML"
+}
+
+
+
+# 9. 提取IRR、95%CI和P值
+
+
+b <- coef(model_primary)
+
+V <- vcov(model_primary)
+
+se <- sqrt(diag(V)[names(b)])
+
+z <- b / se
+
+p <- 2 * pnorm(-abs(z))
+
+result_coef <- data.frame(
+  Term = names(b),
+  Estimate = b,
+  SE = se,
+  IRR = exp(b),
+  CI_lower = exp(b - 1.96 * se),
+  CI_upper = exp(b + 1.96 * se),
+  P_value = p,
+  stringsAsFactors = FALSE
+)
+
+
+
+# 10. 表格整理
+label_map <- c(
+  
+  Therapeutic_area = "Therapeutic area",
+  
+  Modality = "Modality",
+  
+  Near_regulatory_deadline_approval =
+    "Near-regulatory deadline vs Regular approval",
+  
+  Number_pivotaltrial_type =
+    "Number of pivotal trials",
+  
+  Control_type = "Control type",
+  
+  Blinding = "Blinding",
+  
+  Randomized = "Randomization",
+  
+  Safety_outcome = "Safety outcome"
+)
+
+
+result_rows <- list()
+
+for (v in vars) {
+  
+  ref <- levels_map[[v]][1]
+  
+  for (lv in levels_map[[v]]) {
+    
+    if (lv == ref) {
+      
+      result_rows[[length(result_rows) + 1L]] <- data.frame(
+        Characteristic = label_map[[v]],
+        Category = lv,
+        Adjusted_IRR = 1,
+        CI_lower = 1,
+        CI_upper = 1,
+        P_value = "-",
+        stringsAsFactors = FALSE
+      )
+      
+    } else {
+      
+      term <- paste0(v, lv)
+      
+      hit <- which(result_coef$Term == term)
+      
+      if (length(hit) != 1) {
+        stop("无法匹配模型系数：", term)
+      }
+      
+      result_rows[[length(result_rows) + 1L]] <- data.frame(
+        Characteristic = label_map[[v]],
+        Category = lv,
+        Adjusted_IRR = result_coef$IRR[hit],
+        CI_lower = result_coef$CI_lower[hit],
+        CI_upper = result_coef$CI_upper[hit],
+        P_value = fmt_p(result_coef$P_value[hit]),
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+}
+
+
+multivariable_table <- do.call(
+  rbind,
+  result_rows
+)
+
+rownames(multivariable_table) <- NULL
+
+View(multivariable_table)

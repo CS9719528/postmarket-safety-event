@@ -8,9 +8,9 @@ library(ggplot2)
 library(gridExtra)
 library(grid)
 
-setwd("E:/挪电脑/PPD/3 创新药毒性/修回2/原始数据核查/【正式版数据和代码留档】/raw data")
-overall_raw_data<-read_xlsx("Overall_双变量分析工作表及缺失核查.xlsx")
-all_event_raw_data<-read_xlsx("all_event.xlsx")
+setwd("")
+overall_raw_data<-read_xlsx("")
+all_event_raw_data<-read_xlsx("")
 
 # 1. 数据整理及核验 -------------------------------------------------------
 

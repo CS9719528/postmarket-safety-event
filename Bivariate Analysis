@@ -1,0 +1,533 @@
+rm(list = ls())
+
+library(readxl)
+library(readxl)
+library(dplyr)
+library(cmprsk)
+library(ggplot2)
+library(gridExtra)
+library(grid)
+
+setwd("E:/挪电脑/PPD/3 创新药毒性/修回2/原始数据核查/【正式版数据和代码留档】/raw data")
+overall_raw_data<-read_xlsx("Overall_双变量分析工作表及缺失核查.xlsx")
+all_event_raw_data<-read_xlsx("all_event.xlsx")
+
+# 1. 数据整理及核验 -------------------------------------------------------
+
+dat <- as.data.frame(overall_raw_data, check.names = FALSE)
+names(dat) <- trimws(names(dat))
+
+if (anyDuplicated(names(dat))) {
+  stop("发现重复列名，请检查数据。")
+}
+
+clean_chr <- function(x, keep_none = FALSE) {
+  x <- as.character(x)
+  x <- gsub("[\u00A0\u2007\u202F]", " ", x, perl = TRUE)
+  x <- gsub("[\u200B-\u200D\uFEFF]", "", x, perl = TRUE)
+  x <- trimws(gsub("[[:space:]]+", " ", x, perl = TRUE))
+  
+  bad <- c(
+    "", "na", "n/a", "n.a.", "nan", "null", "not available",
+    "not avilable", "not avaliable", "not reported", "not applicable",
+    "unknown", "未报告", "未知", "不详", "缺失", "无数据"
+  )
+  if (!keep_none) bad <- c(bad, "none")
+  x[tolower(x) %in% bad] <- NA_character_
+  x
+}
+
+for (v in names(dat)) {
+  if (is.character(dat[[v]]) || is.factor(dat[[v]])) {
+    dat[[v]] <- clean_chr(dat[[v]])
+  }
+}
+
+required <- c(
+  "BLAnumber", "time_year", "status",
+  "Therapeutic_area", "Modality",
+  "Near_regulatory_deadline_approval", "Number_pivotaltrial_type",
+  "Control_type", "Blinding", "Randomized", "Safety_outcome"
+)
+
+missing_cols <- setdiff(required, names(dat))
+if (length(missing_cols)) {
+  stop("缺少必要字段：", paste(missing_cols, collapse = ", "))
+}
+
+dat$BLAnumber <- clean_chr(dat$BLAnumber)
+
+if (anyNA(dat$BLAnumber) || anyDuplicated(dat$BLAnumber)) {
+  stop("BLAnumber有缺失或重复，不符合每个BLA一行的要求。")
+}
+
+strict_num <- function(x, variable) {
+  z <- suppressWarnings(as.numeric(as.character(x)))
+  if (any(!is.na(x) & is.na(z))) {
+    stop(variable, "中存在非数值条目。")
+  }
+  z
+}
+
+dat$time_year <- strict_num(dat$time_year, "time_year")
+dat$status <- strict_num(dat$status, "status")
+
+if (any(!is.finite(dat$time_year) | dat$time_year < 0)) {
+  stop("time_year有缺失、负数或非有限值。")
+}
+if (any(is.na(dat$status) | !(dat$status %in% c(0, 1, 2)))) {
+  stop("status只能为0、1、2且不能缺失。")
+}
+
+if ("status_KM" %in% names(dat)) {
+  sk <- strict_num(dat$status_KM, "status_KM")
+  if (any(is.na(sk) | sk != as.integer(dat$status == 1))) {
+    stop("status_KM与status不一致，请先核查。")
+  }
+}
+
+# 删除数据表中与本次分析无关的列。
+dat <- dat[, required, drop = FALSE]
+
+# 2. 分类变量及参照组 -----------------------------------------------------
+
+dat$Modality <- as.character(dat$Modality)
+dat$Modality[tolower(dat$Modality) == "enzyme"] <- "Enzyme"
+dat$Modality[tolower(dat$Modality) == "other"] <- "Other"
+dat$Modality[tolower(dat$Modality) %in% c("bispecific antibody", "bsab")] <-
+  "Bispecific antibody"
+
+dat$Number_pivotaltrial_type <- as.character(dat$Number_pivotaltrial_type)
+dat$Number_pivotaltrial_type[
+  dat$Number_pivotaltrial_type %in% c("<=1", "≤ 1", "<= 1")
+] <- "≤1"
+dat$Number_pivotaltrial_type[
+  dat$Number_pivotaltrial_type %in% c(">=3", "≥ 3", ">= 3")
+] <- "≥3"
+
+priority <- c(
+  "Therapeutic_area", "Modality", "Near_regulatory_deadline_approval",
+  "Number_pivotaltrial_type", "Control_type", "Blinding",
+  "Randomized", "Safety_outcome"
+)
+
+pretty <- c(
+  "Therapeutic_area" = "Therapeutic area",
+  "Modality" = "Modality",
+  "Near_regulatory_deadline_approval" = "Near-regulatory deadline vs Regular approval",
+  "Number_pivotaltrial_type" = "Number of pivotal trials",
+  "Control_type" = "Control type",
+  "Blinding" = "Blinding",
+  "Randomized" = "Randomization",
+  "Safety_outcome" = "Safety outcome"
+)
+
+level_order <- list(
+  "Therapeutic_area" = c(
+    "Oncology and Hematology", "Anti-infective products", "Autoimmune",
+    "Cardiology", "Endocrinology", "Neurology products", "Other"
+  ),
+  "Modality" = c(
+    "mAb", "Bispecific antibody", "ADC", "Enzyme", "Fusion Protein", "Other"
+  ),
+  "Near_regulatory_deadline_approval" = c("N", "Y"),
+  "Number_pivotaltrial_type" = c("≤1", "2", "≥3"),
+  "Control_type" = c("Non-concurrent", "Active or placebo control"),
+  "Blinding" = c("Non-double-blind", "Double-blind"),
+  "Randomized" = c("Non-randomized", "Randomized"),
+  "Safety_outcome" = c("Not prespecified", "Prespecified")
+)
+
+cat_vars <- priority
+
+# 3. 统计辅助函数
+
+fmt_p <- function(p) {
+  if (length(p) == 0 || is.na(p)) return(NA_character_)
+  if (p < 0.001) return("<0.001")
+  sprintf("%.3f", p)
+}
+
+choose_levels <- function(x, v) {
+  observed <- unique(x[!is.na(x)])
+  expected <- level_order[[v]]
+  extra <- setdiff(observed, expected)
+  
+  if (length(extra)) {
+    stop(v, "出现预期之外的类别：", paste(extra, collapse = ", "))
+  }
+  if (!(expected[1] %in% observed)) {
+    stop(v, "指定参照组不存在：", expected[1])
+  }
+  
+  intersect(expected, observed)
+}
+
+get_one_curve <- function(dg) {
+  if (nrow(dg) == 0L) {
+    return(list(time = 0, est = 0, var = 0, error = "empty"))
+  }
+  
+  if (sum(dg$status == 1L) == 0L) {
+    return(list(time = c(0, max(dg$time)), est = c(0, 0),
+                var = c(0, 0), error = ""))
+  }
+  
+  ci <- tryCatch(
+    cmprsk::cuminc(
+      ftime = dg$time, fstatus = dg$status,
+      group = rep("All", nrow(dg)), cencode = 0, rho = 0
+    ),
+    error = function(e) e
+  )
+  
+  if (inherits(ci, "error")) {
+    return(list(time = numeric(), est = numeric(), var = numeric(),
+                error = conditionMessage(ci)))
+  }
+  
+  cc <- ci[["All 1"]]
+  if (is.null(cc)) {
+    return(list(time = numeric(), est = numeric(), var = numeric(),
+                error = "All 1曲线缺失"))
+  }
+  
+  list(time = cc$time, est = cc$est, var = cc$var, error = "")
+}
+
+# 8年CIF只在该组最大观察时间覆盖8年时给出
+point_at <- function(curve, t, max_followup) {
+  if (nzchar(curve$error) || !is.finite(max_followup) || max_followup < t) {
+    return(c(est = NA_real_, var = NA_real_))
+  }
+  
+  ix <- which(curve$time <= t)
+  if (!length(ix)) return(c(est = 0, var = 0))
+  
+  j <- max(ix)
+  c(est = as.numeric(curve$est[j]), var = as.numeric(curve$var[j]))
+}
+
+# 4. 逐一竞争风险双变量分析
+
+raw_rows <- list()
+plot_info <- list()
+
+for (i in seq_along(cat_vars)) {
+  v <- cat_vars[i]
+  x <- clean_chr(dat[[v]])
+  
+  # 每个变量单独采用完整案例
+  keep <- !is.na(x)
+  d <- data.frame(
+    BLA = dat$BLAnumber[keep],
+    time = dat$time_year[keep],
+    status = as.integer(dat$status[keep]),
+    group = x[keep],
+    stringsAsFactors = FALSE
+  )
+  
+  levels_now <- choose_levels(d$group, v)
+  d$group <- factor(d$group, levels = levels_now)
+  levels_now <- levels(d$group)
+  
+  label <- if (v %in% names(pretty)) unname(pretty[[v]]) else v
+  
+  # Gray检验
+  gray_p <- NA_real_
+  gray_stat <- NA_real_
+  gray_df <- NA_real_
+  gray_note <- ""
+  
+  if (length(levels_now) < 2L) {
+    gray_note <- "Less than 2 observed groups"
+  } else if (sum(d$status == 1) == 0) {
+    gray_note <- "No target event"
+  } else {
+    fit_multi <- tryCatch(
+      cmprsk::cuminc(
+        ftime = d$time, fstatus = d$status,
+        group = d$group, cencode = 0, rho = 0
+      ),
+      error = function(e) e
+    )
+    
+    if (inherits(fit_multi, "error")) {
+      gray_note <- conditionMessage(fit_multi)
+    } else if (!is.null(fit_multi$Tests) &&
+               "1" %in% rownames(fit_multi$Tests)) {
+      gray_stat <- unname(fit_multi$Tests["1", "stat"])
+      gray_p <- unname(fit_multi$Tests["1", "pv"])
+      gray_df <- unname(fit_multi$Tests["1", "df"])
+    } else {
+      gray_note <- "No Gray test returned for cause 1"
+    }
+  }
+  
+  # 各组分别估计8年CIF及方差。
+  curves <- vector("list", length(levels_now))
+  names(curves) <- levels_now
+  
+  cif8 <- rep(NA_real_, length(levels_now))
+  var8 <- rep(NA_real_, length(levels_now))
+  curve_notes <- character(length(levels_now))
+  
+  max_g <- vapply(
+    levels_now,
+    function(g) max(d$time[d$group == g]),
+    numeric(1)
+  )
+  
+  for (j in seq_along(levels_now)) {
+    g <- levels_now[j]
+    dg <- d[d$group == g, , drop = FALSE]
+    
+    curves[[j]] <- get_one_curve(dg)
+    ans <- point_at(curves[[j]], 8, max_g[j])
+    
+    cif8[j] <- unname(ans["est"])
+    var8[j] <- unname(ans["var"])
+    curve_notes[j] <- curves[[j]]$error
+  }
+  
+  se8 <- sqrt(pmax(0, var8))
+  ci_lower <- pmax(0, cif8 - 1.96 * se8)
+  ci_upper <- pmin(1, cif8 + 1.96 * se8)
+  
+  reference <- levels_now[1]
+  
+  for (j in seq_along(levels_now)) {
+    g <- levels_now[j]
+    is_ref <- j == 1L
+    
+    rd <- if (is_ref || anyNA(c(cif8[j], cif8[1]))) {
+      NA_real_
+    } else {
+      cif8[j] - cif8[1]
+    }
+    
+    se_rd <- if (is_ref || anyNA(c(var8[j], var8[1]))) {
+      NA_real_
+    } else {
+      sqrt(max(0, var8[j]) + max(0, var8[1]))
+    }
+    
+    rd_lo <- if (is_ref || is.na(se_rd)) NA_real_ else rd - 1.96 * se_rd
+    rd_hi <- if (is_ref || is.na(se_rd)) NA_real_ else rd + 1.96 * se_rd
+    z <- if (is_ref || is.na(se_rd) || se_rd <= 0) NA_real_ else rd / se_rd
+    p_z <- if (is.na(z)) NA_real_ else 2 * pnorm(-abs(z))
+    
+    raw_rows[[length(raw_rows) + 1L]] <- data.frame(
+      Order = i,
+      Variable = v,
+      Characteristic = label,
+      Category = g,
+      Reference = reference,
+      CIF_8y = cif8[j],
+      CIF_CI_lower = ci_lower[j],
+      CIF_CI_upper = ci_upper[j],
+      Risk_difference_8y = rd,
+      RD_CI_lower = rd_lo,
+      RD_CI_upper = rd_hi,
+      Wald_Z = z,
+      Wald_P_value = p_z,
+      Gray_P_value = if (j == 1L) gray_p else NA_real_,
+      Is_reference = is_ref,
+      Gray_note = gray_note,
+      Curve_note = curve_notes[j],
+      check.names = FALSE
+    )
+  }
+  
+  plot_info[[i]] <- list(
+    var = v, label = label, data = d, levels = levels_now,
+    curves = curves, gray_p = gray_p, gray_note = gray_note
+  )
+}
+
+# 5. 整理表格
+
+bivariate_table <- dplyr::bind_rows(raw_rows) %>%
+  dplyr::mutate(
+    CIF_8y_percent = round(100 * CIF_8y, 1),
+    CIF_95CI_lower_percent = round(100 * CIF_CI_lower, 1),
+    CIF_95CI_upper_percent = round(100 * CIF_CI_upper, 1),
+    Risk_difference_pp = round(100 * Risk_difference_8y, 1),
+    RD_95CI_lower_pp = round(100 * RD_CI_lower, 1),
+    RD_95CI_upper_pp = round(100 * RD_CI_upper, 1),
+    Wald_P_value = vapply(Wald_P_value, fmt_p, character(1)),
+    Gray_P_value = vapply(Gray_P_value, fmt_p, character(1))
+  ) %>%
+  dplyr::select(
+    Characteristic, Category, Reference,
+    CIF_8y_percent, CIF_95CI_lower_percent, CIF_95CI_upper_percent,
+    Risk_difference_pp, RD_95CI_lower_pp, RD_95CI_upper_pp,
+    Wald_P_value, Gray_P_value
+  )
+
+View(bivariate_table)
+
+make_cif_plot <- function(one, show_p=TRUE) {
+  d <- one$data; lev <- one$levels
+  xmax <- max(8, ceiling(max(d$time)))
+  x_breaks <- seq(0,xmax,by=if (xmax>18) 2 else 1)
+  # 绘图专用：风险人数与主图使用相同时间刻度及两端留白。
+  if (tail(x_breaks,1) != xmax) x_breaks <- c(x_breaks,xmax)
+  risk_breaks <- x_breaks
+  x_pad <- max(0.35, xmax * 0.035)
+  shared_x <- function() ggplot2::scale_x_continuous(
+    limits=c(0,xmax), breaks=x_breaks,
+    expand=ggplot2::expansion(add=c(x_pad,x_pad)))
+  curves_df <- list()
+  for (j in seq_along(lev)) {
+    g <- lev[j]; dg <- d[d$group == g,,drop=FALSE]
+    cc <- one$curves[[j]]
+    if (nzchar(cc$error)) next
+    xx <- c(0,cc$time,max(dg$time))
+    yy <- c(0,cc$est,tail(cc$est,1))
+    curves_df[[length(curves_df)+1L]] <- data.frame(time=xx,CIF=yy,Group=g)
+  }
+  if (!length(curves_df)) stop("没有可以绘制的CIF曲线。")
+  cdat <- dplyr::bind_rows(curves_df)
+  cdat$Group <- factor(cdat$Group,levels=lev)
+  # 绘图配色：不改变 lev 的顺序或统计参照组。
+  palette_list <- list(
+    "1"=c("#355C68"),
+    "2"=c("#355C68","#F89B2D"),
+    "3"=c("#355C68","#F89B2D","#C44E52"),
+    "4"=c("#355C68","#F89B2D","#C44E52","#59A14F"),
+    "5"=c("#355C68","#F89B2D","#C44E52","#59A14F","#9467BD"),
+    "6"=c("#355C68","#F89B2D","#C44E52","#59A14F","#9467BD","#937860"),
+    "7"=c("#355C68","#F89B2D","#4C78A8","#C44E52","#59A14F","#9467BD","#937860"))
+  pal <- if (length(lev)<=7L) palette_list[[as.character(length(lev))]] else
+    c(palette_list[["7"]], grDevices::hcl.colors(length(lev)-7L, "Dark 3"))
+  names(pal) <- lev
+  # 二分类中，常规/具备该设计特征的组用蓝灰，另一组用橙色。
+  if (length(lev)==2L) {
+    blue_group <- intersect(lev,c("N","Active or placebo control","Double-blind",
+                                  "Randomized","Prespecified"))
+    if (length(blue_group)==1L) {
+      pal[blue_group] <- "#355C68"
+      pal[setdiff(lev,blue_group)] <- "#F89B2D"
+    }
+  }
+  # 删失节点：仅标记 status=0，竞争事件 status=2 不作为删失。
+  censor_df <- dplyr::bind_rows(lapply(seq_along(lev), function(j) {
+    g <- lev[j]
+    cc <- one$curves[[j]]
+    tt <- d$time[d$group == g & d$status == 0L]
+    if (nzchar(cc$error) || !length(tt)) return(NULL)
+    ix <- findInterval(tt, cc$time)
+    data.frame(time=tt, CIF=c(0,cc$est)[ix+1L], Group=g)
+  }))
+  if (!nrow(censor_df)) censor_df <- data.frame(
+    time=numeric(), CIF=numeric(), Group=character())
+  censor_df$Group <- factor(censor_df$Group, levels=lev)
+  top <- min(1,max(0.12,max(cdat$CIF,na.rm=TRUE)*1.22))
+  gp <- ggplot2::ggplot(cdat,ggplot2::aes(x=time,y=CIF,colour=Group,group=Group))+
+    ggplot2::geom_step(linewidth=0.85,direction="hv")+
+    ggplot2::geom_point(data=censor_df, shape=3, size=2.0, stroke=0.6,
+                        show.legend=FALSE)+
+    ggplot2::scale_color_manual(values=pal,drop=FALSE)+
+    shared_x()+
+    ggplot2::scale_y_continuous(limits=c(0,top),
+                                labels=function(x)sprintf("%.0f%%",100*x),expand=c(0,0))+
+    ggplot2::labs(title=one$label,x="Time Since FDA Approval, y",
+                  y="Cumulative Incidence of Postmarket Safety Events",colour=one$label)+
+    ggplot2::theme_bw(base_size=11)+
+    ggplot2::theme(legend.position="none",panel.grid.minor=ggplot2::element_blank(),
+                   plot.title=ggplot2::element_text(face="bold"))
+  if (show_p) {
+    gp <- gp + ggplot2::annotate("text",x=xmax*.97,y=top*.96,
+                                 label=paste0("Gray's test P ",if(is.na(one$gray_p))"= NE" else
+                                   if(one$gray_p<0.001)"< 0.001" else
+                                     paste0("= ",sprintf("%.3f",one$gray_p))),
+                                 hjust=1,vjust=1,size=3.6)
+  }
+  risks <- lapply(lev,function(g) {
+    times <- d$time[d$group == g]
+    as.integer(vapply(risk_breaks,function(t)sum(times>=t),integer(1)))
+  })
+  riskmat <- do.call(rbind,risks)
+  # 用 ggplot 绘制风险人数表
+  riskdf <- data.frame(
+    Group=factor(rep(lev,each=length(risk_breaks)),levels=rev(lev)),
+    time=rep(risk_breaks,times=length(lev)),
+    N=as.vector(t(riskmat)))
+  rp <- ggplot2::ggplot(riskdf,ggplot2::aes(x=time,y=Group))+
+    ggplot2::geom_text(ggplot2::aes(label=N),size=3.1,colour="black")+
+    shared_x()+
+    ggplot2::scale_y_discrete(drop=FALSE,expand=ggplot2::expansion(add=.6))+
+    ggplot2::labs(title="Number at risk",x="Time Since FDA Approval, y",y=NULL)+
+    ggplot2::theme_bw(base_size=11)+
+    ggplot2::theme(legend.position="none",panel.grid.minor=ggplot2::element_blank(),
+                   panel.grid.major.y=ggplot2::element_blank(),
+                   axis.ticks.y=ggplot2::element_blank(),
+                   axis.text.y=ggplot2::element_text(size=9,margin=ggplot2::margin(r=5)),
+                   plot.title=ggplot2::element_text(size=10,face="plain"))
+  
+  # 直接设置风险表左侧文字 grob 的颜色，避免依赖不受支持的向量化 element_text。
+  colour_axis_labels <- function(g) {
+    if (inherits(g,"text") && length(g$label)) {
+      lab <- as.character(g$label)
+      if (all(lab %in% names(pal))) g$gp$col <- unname(pal[lab])
+    }
+    if (!is.null(g$grobs)) g$grobs <- lapply(g$grobs,colour_axis_labels)
+    if (!is.null(g$children) && length(g$children))
+      g$children <- do.call(grid::gList,lapply(g$children,colour_axis_labels))
+    g
+  }
+  upper <- ggplot2::ggplotGrob(gp)
+  lower <- ggplot2::ggplotGrob(rp)
+  axis_left <- which(lower$layout$name=="axis-l")
+  lower$grobs[axis_left] <- lapply(lower$grobs[axis_left],colour_axis_labels)
+  # 共享全部列宽，确保两个 panel 的左右边框严格对齐。
+  common_widths <- grid::unit.pmax(upper$widths,lower$widths)
+  upper$widths <- common_widths
+  lower$widths <- common_widths
+  gridExtra::arrangeGrob(upper,lower,ncol=1,
+                         heights=c(4.7,max(1.6,.25*length(lev)+.85)))
+}
+
+# 6. 图片
+# Therapeutic_area
+plot_therapeutic_area_with_gray_p <- make_cif_plot(plot_info[[1]], show_p = TRUE)
+grid::grid.newpage()
+grid::grid.draw(plot_therapeutic_area_with_gray_p)
+
+# Modality
+plot_modality_with_gray_p <- make_cif_plot(plot_info[[2]], show_p = TRUE)
+grid::grid.newpage()
+grid::grid.draw(plot_modality_with_gray_p)
+
+
+# Near_regulatory_deadline_approval
+plot_near_regulatory_deadline_approval_with_gray_p <- make_cif_plot(plot_info[[3]], show_p = TRUE)
+grid::grid.newpage()
+grid::grid.draw(plot_near_regulatory_deadline_approval_with_gray_p)
+
+# Number_pivotaltrial_type
+plot_number_pivotaltrial_type_with_gray_p <- make_cif_plot(plot_info[[4]], show_p = TRUE)
+grid::grid.newpage()
+grid::grid.draw(plot_number_pivotaltrial_type_with_gray_p)
+
+# Control_type
+plot_control_type_with_gray_p <- make_cif_plot(plot_info[[5]], show_p = TRUE)
+grid::grid.newpage()
+grid::grid.draw(plot_control_type_with_gray_p)
+
+# Blinding
+plot_blinding_with_gray_p <- make_cif_plot(plot_info[[6]], show_p = TRUE)
+grid::grid.newpage()
+grid::grid.draw(plot_blinding_with_gray_p)
+
+# Randomized
+plot_randomized_with_gray_p <- make_cif_plot(plot_info[[7]], show_p = TRUE)
+grid::grid.newpage()
+grid::grid.draw(plot_randomized_with_gray_p)
+
+# Safety_outcome
+plot_safety_outcome_with_gray_p <- make_cif_plot(plot_info[[8]], show_p = TRUE)
+grid::grid.newpage()
+grid::grid.draw(plot_safety_outcome_with_gray_p)
+
